@@ -139,10 +139,15 @@ int main(int argc, char **argv) {
     DEFER({ delete target; });
 
     photon::fs::IFile* src_file = nullptr;
+    photon::fs::IFile* indexed_file = nullptr;
     SHA256File* checksum_file = nullptr;
 
     auto tarf = open_file(input_path.c_str(), O_RDONLY, 0666);
-    DEFER(delete tarf);
+    DEFER({
+        delete checksum_file;
+        delete indexed_file;
+        delete tarf;
+    });
 
     struct stat st;
     auto ret = tarf->fstat(&st);
@@ -152,12 +157,16 @@ int main(int argc, char **argv) {
     if (S_ISFIFO(st.st_mode)) {
         src_file = new FIFOFile(tarf);
     } else if (is_gzfile(tarf)) {
-        if (gz_index_path != "") {
-            auto res = create_gz_index(tarf, gz_index_path.c_str(), 1024*1024);
-            LOG_INFO("create_gz_index ", VALUE(res));
-            tarf->lseek(0, 0);
+        if (!gz_index_path.empty()) {
+            if (tarf->lseek(0, 0) < 0)
+                LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
+            indexed_file = open_indexed_gzfile_adaptor(tarf, gz_index_path.c_str(), 1024 * 1024);
+            if (indexed_file == nullptr)
+                LOG_ERRNO_RETURN(0, -1, "failed to open indexed gzip layer");
+            src_file = indexed_file;
+        } else {
+            src_file = open_gzfile_adaptor(input_path.c_str());
         }
-        src_file = open_gzfile_adaptor(input_path.c_str());
     } else if (is_zstdfile(tarf)) {
         src_file = open_zstdfile_adaptor(tarf, /*ownership=*/false);
     } else {
@@ -165,22 +174,30 @@ int main(int argc, char **argv) {
     }
 
     if (!sha256_checksum.empty()) {
-        src_file = checksum_file = new_sha256_file(src_file, true);
+        src_file = checksum_file = new_sha256_file(src_file, /*ownership=*/false);
     }
 
     photon::fs::IFile* base_file = raw ? nullptr : ((ImageFile *)imgfile)->get_base();
 
     auto tar = new UnTar(src_file, target, 0, 4096, base_file, gen_turboOCI);
+    DEFER(delete tar);
 
     if (tar->extract_all() < 0) {
         fprintf(stderr, "failed to extract\n");
-        exit(-1);
+        return -1;
     } else {
         if (checksum_file != nullptr) {
             auto calc = checksum_file->sha256_checksum();
             if (calc != sha256_checksum) {
                 fprintf(stderr, "sha256 checksum mismatch, expect: %s, got: %s\n", sha256_checksum.c_str(), calc.c_str());
-                exit(-1);
+                return -1;
+            }
+        }
+        if (indexed_file != nullptr) {
+            auto *indexed = dynamic_cast<IIndexedGzFile *>(indexed_file);
+            if (indexed == nullptr || indexed->finalize_index() != 0) {
+                fprintf(stderr, "failed to finalize gzip index\n");
+                return -1;
             }
         }
         fprintf(stdout, "overlaybd-apply done\n");

@@ -21,6 +21,13 @@
 #include <photon/fs/virtual-file.h>
 #include <photon/net/socket.h>
 
+class IIndexedGzFile {
+public:
+    virtual ~IIndexedGzFile() = default;
+    // Drain any remaining gzip stream/trailer and persist the index file.
+    virtual int finalize_index() = 0;
+};
+
 class IGzFile :  public photon::fs::VirtualReadOnlyFile {
 public :
     // return full filename of gzip index
@@ -29,5 +36,8 @@ public :
 };
 
 photon::fs::IFile* open_gzfile_adaptor(const char *path);
+// Read a local gzip stream once while building its TurboOCI gzip index.
+photon::fs::IFile* open_indexed_gzfile_adaptor(photon::fs::IFile *source,
+    const char *index_path, off_t span);
 IGzFile* open_gzstream_file(IStream *sock, ssize_t st_size,
     bool save_index = true, const char *uid = nullptr, const char *workdir = nullptr);

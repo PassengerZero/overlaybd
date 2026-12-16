@@ -98,18 +98,36 @@ int main(int argc, char **argv) {
     if (ZFile::is_zfile(tarf) == 1) {
         tarf = ZFile::zfile_open_ro(tarf, true, true);
     }
-    DEFER(delete tarf);
+    bool indexed_source = false;
+    DEFER({
+        if (indexed_source)
+            delete src_file;
+        delete tarf;
+    });
 
     if (is_gzfile(tarf)) {
-        auto res = create_gz_index(tarf, gz_index_path.c_str(), 1024 * 1024);
-        LOG_INFO("create_gz_index as ` `", gz_index_path, VALUE(res));
-        tarf->lseek(0, 0);
-        src_file = open_gzfile_adaptor(input_path.c_str());
+        // Build the gzip index from the same inflate stream that feeds UnTar/LibErofs.
+        // This removes the previous full second pass over the compressed layer.
+        if (tarf->lseek(0, 0) < 0)
+            LOG_ERROR_RETURN(0, -1, "failed to rewind gzip layer");
+        src_file = open_indexed_gzfile_adaptor(tarf, gz_index_path.c_str(), 1024 * 1024);
+        if (src_file == nullptr)
+            LOG_ERRNO_RETURN(0, -1, "failed to open indexed gzip layer");
+        indexed_source = true;
     } else {
         src_file = tarf;
     }
+    auto finalize_indexed_source = [&]() -> int {
+        if (!indexed_source)
+            return 0;
+        auto *indexed = dynamic_cast<IIndexedGzFile *>(src_file);
+        return indexed == nullptr ? -1 : indexed->finalize_index();
+    };
     if (export_tar_headers) {
-        return dump_tar_headers(src_file, image_config_path);
+        auto ret = dump_tar_headers(src_file, image_config_path);
+        if (ret < 0 || finalize_indexed_source() != 0)
+            return -1;
+        return 0;
     }
     auto lfs = new_localfs_adaptor();
     if (lfs->access(image_config_path.c_str(), 0) != 0) {
@@ -130,13 +148,14 @@ int main(int argc, char **argv) {
         ImageConfigNS::ImageConfig cfg;
         if (!cfg.ParseJSON(image_config_path)) {
             fprintf(stderr, "failed to parse image config\n");
-            exit(-1);
+            return -1;
         }
 
         auto tar = new LibErofs(imgfile, 4096, import_tar_headers);
+        DEFER(delete tar);
         if (tar->extract_tar(src_file, true, cfg.lowers().size() == 0) < 0) {
             fprintf(stderr, "failed to extract\n");
-            exit(-1);
+            return -1;
         }
     } else {
         auto target = create_ext4fs(imgfile, mkfs, false, "/");
@@ -147,10 +166,15 @@ int main(int argc, char **argv) {
         int option = (import_tar_headers ? TAR_IGNORE_CRC : 0);
         auto tar =
             new UnTar(src_file, target, option, 4096, base_file, gen_turboOCI, import_tar_headers);
+        DEFER(delete tar);
         if (tar->extract_all() < 0) {
             fprintf(stderr, "failed to extract\n");
-            exit(-1);
+            return -1;
         }
+    }
+    if (finalize_indexed_source() != 0) {
+        fprintf(stderr, "failed to finalize gzip index\n");
+        return -1;
     }
     fprintf(stdout, "turboOCI-apply done\n");
     return 0;
